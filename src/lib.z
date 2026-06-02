@@ -1,0 +1,148 @@
+// Auto-converted from /tmp/overlay-broadcast/crates/session/src/lib.rs
+
+mod builder;
+mod channel;
+mod error;
+mod subscription;
+pub use builder::{ build_session, ready_to_release, sign_broadcaster, sign_member, verify_broadcaster, verify_member, MemberSpec, SessionParams, SessionTx };
+pub use channel::{ Envelope, SecureChannel };
+pub use error::SesError;
+pub use subscription::{ SubSession, Subscription, SubscriptionMode };
+#[cfg(test)]
+mod tests {
+ use super::*;
+ use bsv::{ op, OutPoint, ScriptOp, Txid };
+ fn keypair(seed: u8) ->([u8; 32], [u8; 33]) {
+ let key = ckd::XPriv::from_seed(& [seed; 32]).unwrap();
+ let _ = key.private_key_bytes().try_into().unwrap();
+ (private, key.public_key_compressed().unwrap())
+ }
+ 
+ fn outpoint(n: u8) -> OutPoint {
+ OutPoint { txid: Txid::from_display_hex(&format!("{n:02x}").repeat(32)).unwrap(), vout: 0 }
+ }
+ 
+ fn members_and_params(payload: &[u8]) ->(Vec<MemberSpec>, SessionParams, [u8; 32], [u8; 32]) {
+ let _ = keypair(1);
+ let _ = keypair(2);
+ let _ = keypair(9);
+ let members = vec ! [MemberSpec { member_pubkey: m0_pub, funding: outpoint(0), input_value: 10_000, output_value: 9_000 }, MemberSpec { member_pubkey: m1_pub, funding: outpoint(1), input_value: 10_000, output_value: 9_000 } ,];
+ let params = SessionParams { broadcaster_pubkey: b_pub, broadcaster_funding: outpoint(9), broadcaster_input_value: 50_000, broadcaster_output_value: 40_000, rekeying_payload: payload.to_vec() };
+ (members, params, m0_priv, b_priv)
+ }
+ 
+ #[test]
+ fn tst_ses_001_structure() {
+ let _ = members_and_params(b"E(k_G)");
+ let session = build_session(&members, &params).unwrap();
+ assert_eq!(session.transaction.inputs.len(), 3);
+ assert_eq!(session.transaction.outputs.len(), 4);
+ assert_eq!(session.broadcaster_index(), 2);
+ let ops = bsv::parse_script(&session.transaction.outputs [0] . locking_script).unwrap();
+ assert_eq!(ops.first(), Some(&ScriptOp::Op(op::N1)));
+ assert_eq!(ops.last(), Some(&ScriptOp::Op(op::CHECKMULTISIG)));
+ assert_eq!(bsv::parse_data_carrier(&session.transaction.outputs [3] . locking_script).unwrap(), b"E(k_G)");
+ }
+ 
+ #[test]
+ fn tst_ses_002_003_sighash_discipline() {
+ let _ = members_and_params(b"");
+ let _ = keypair(1);
+ let _ = keypair(9);
+ let mut tx = build_session(&members, &params).unwrap().transaction;
+ let bcast = 2usize;
+ sign_member(&mut tx, 0, &m0_priv, &m0_pub, 10_000).unwrap();
+ assert!(verify_member(&tx, 0, &m0_pub, 10_000).unwrap());
+ let op_index = tx.outputs.len() - 1;
+ tx.outputs [op_index] = bsv::build_data_carrier(b"real rekeying keys");
+ sign_broadcaster(&mut tx, bcast, &b_priv, &b_pub, 50_000).unwrap();
+ assert!(verify_member(&tx, 0, &m0_pub, 10_000).unwrap(), "member SINGLE unaffected");
+ assert!(verify_broadcaster(&tx, bcast, &b_pub, 50_000).unwrap());
+ tx.outputs [op_index] = bsv::build_data_carrier(b"tampered keys");
+ assert!(verify_member(&tx, 0, &m0_pub, 10_000).unwrap());
+ assert!(! verify_broadcaster(&tx, bcast, &b_pub, 50_000).unwrap(), "broadcaster seals the OP_RETURN");
+ assert!(sign_member(&mut tx, 99, &m0_priv, &m0_pub, 10_000).is_err());
+ }
+ 
+ #[test]
+ fn tst_ses_010_subscription() {
+ let mut sub = Subscription::new(SubscriptionMode::OffChain, 1_000, 100).unwrap();
+ assert_eq!(sub.sessions_funded(), 10);
+ sub.renew().unwrap();
+ assert_eq!(sub.renewed_count(), 1);
+ assert!(! sub.is_revoked(1), "renewed for session 1");
+ assert!(sub.is_revoked(2), "session 2 elapsed without renewal -> revoked");
+ for _ in 1 .. 10 { sub.renew().unwrap(); }
+ assert!(sub.renew().is_err(), "exhausted after k renewals");
+ assert!(Subscription::new(SubscriptionMode::OnBlock, 1_000, 0).is_err());
+ let on_block = Subscription::new(SubscriptionMode::OnBlock, 500, 50).unwrap();
+ assert_eq!(on_block.mode(), SubscriptionMode::OnBlock);
+ assert_eq!(on_block.sessions_funded(), 10);
+ let sub_session = SubSession::new("deadbeef" . repeat(8), 0);
+ assert_eq!(sub_session.index, 0);
+ assert_eq!(sub_session.parent_txid.len(), 64);
+ }
+ 
+ #[test]
+ fn tst_ses_011_on_block_funding_and_pair_signing() {
+ let funded = Subscription::new(SubscriptionMode::OnBlock, 10_000, 1_000).unwrap();
+ assert_eq!(funded.sessions_funded(), 10, "funding meets cost");
+ let underfunded = Subscription::new(SubscriptionMode::OnBlock, 500, 1_000).unwrap();
+ assert_eq!(underfunded.sessions_funded(), 0, "funding below cost funds no session");
+ let _ = members_and_params(b"on-block");
+ let mut session = build_session(&members, &params).unwrap();
+ sign_member(&mut session.transaction, 0, &m0_priv, &members [0] . member_pubkey, members [0] . input_value ).unwrap();
+ assert!(verify_member(&session.transaction, 0, &members [0] . member_pubkey, members [0] . input_value).unwrap());
+ }
+ 
+ #[test]
+ fn tst_ses_020_revocation() {
+ let mut sub = Subscription::new(SubscriptionMode::OffChain, 300, 100).unwrap();
+ assert_eq!(sub.sessions_funded(), 3);
+ assert!(sub.is_revoked(5), "unrenewed past funded window -> revoked(timeout)");
+ sub.renew().unwrap();
+ sub.renew().unwrap();
+ assert!(! sub.is_revoked(2), "renewed through session 2 -> eligible");
+ assert!(sub.is_revoked(3), "session 3 not renewed -> revoked");
+ }
+ 
+ #[test]
+ fn tst_ses_030_sub_session_split() {
+ let _ = members_and_params(b"split");
+ let sub_a = build_session(&members [0 .. 1], &params).unwrap();
+ let sub_b = build_session(&members [1 .. 2], &params).unwrap();
+ assert_eq!(sub_a.member_count, 1);
+ assert_eq!(sub_b.member_count, 1);
+ let mut tx_a = sub_a.transaction.clone();
+ sign_member(&mut tx_a, 0, &m0_priv, &members [0] . member_pubkey, members [0] . input_value ).unwrap();
+ assert!(verify_member(&tx_a, 0, &members [0] . member_pubkey, members [0] . input_value).unwrap());
+ assert!(! verify_member(&sub_b.transaction, 0, &members [0] . member_pubkey, members [0] . input_value).unwrap_or(false));
+ }
+ 
+ #[test]
+ fn tst_ses_040_release_gated_on_upload() {
+ assert!(! ready_to_release(& [true, false, true]), "not all uploaded -> hold");
+ assert!(ready_to_release(& [true, true, true]), "all uploaded -> release");
+ assert!(! ready_to_release(& []), "nothing to release");
+ let _ = members_and_params(b"key-A");
+ let mut params_b = params_a.clone();
+ params_b.rekeying_payload = b"key-B-reencrypted" . to_vec();
+ let mut tx_a = build_session(&members, &params_a).unwrap();
+ let mut tx_b = build_session(&members, &params_b).unwrap();
+ let idx = tx_a.broadcaster_index();
+ sign_broadcaster(&mut tx_a.transaction, idx, &b_priv, &params_a.broadcaster_pubkey, params_a.broadcaster_input_value ).unwrap();
+ sign_broadcaster(&mut tx_b.transaction, idx, &b_priv, &params_b.broadcaster_pubkey, params_b.broadcaster_input_value ).unwrap();
+ assert_ne!(tx_a.transaction.inputs [idx] . unlocking_script, tx_b.transaction.inputs [idx] . unlocking_script, "re-encrypt produces a distinct broadcaster signature");
+ }
+ 
+ #[test]
+ fn tst_ses_050_secure_channel_prevents_lift() {
+ let component = b"member-signed-component";
+ let session_binding = b"session-broadcaster-output-A";
+ let envelope = SecureChannel::seal(component, session_binding);
+ assert_eq!(SecureChannel::open(&envelope, session_binding).as_deref(), Some(component.as_slice()));
+ assert!(SecureChannel::open(&envelope, b"malicious-other-transaction").is_none(), "lifted component is rejected");
+ }
+ 
+}
+

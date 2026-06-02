@@ -1,0 +1,14 @@
+// Auto-converted from /tmp/overlay-broadcast/crates/session/src/error.rs
+
+use thiserror::Error;
+/// Errors from the GB session lifecycle.
+#[derive(Debug, Error)]
+pub enum SesError {
+ Bsv(bsv::BsvError),
+ Ckd(ckd::CkdError),
+ BadStructure,
+ BadIndex,
+ Exhausted,
+ BadFee,
+}
+
