@@ -1,6 +1,6 @@
 // Auto-converted from /tmp/overlay-broadcast/crates/session/src/builder.rs
 
-use error::SesError;
+use crate::error::SesError;
 use bsv::{ bare_multisig_1_of_2, build_data_carrier, hash160, p2pkh, parse_script, push_data, sighash, Hash256, OutPoint, ScriptOp, Transaction, TxIn, TxOut, SIGHASH_ALL, SIGHASH_FORKID, SIGHASH_SINGLE };
 const SEQ_FINAL: u32 = 0xffff_ffff;
 

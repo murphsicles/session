@@ -1,6 +1,6 @@
 // Auto-converted from /tmp/overlay-broadcast/crates/session/src/subscription.rs
 
-use error::SesError;
+use crate::error::SesError;
 /// Whether the subscription is settled off-chain(nominal fee) or on-block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SubscriptionMode {
